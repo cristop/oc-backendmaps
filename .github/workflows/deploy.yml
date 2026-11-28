@@ -1,0 +1,70 @@
+name: Deploy plugin
+
+# push a dev    -> despliega en DEV  (environment "development")
+# push a master -> despliega en PROD (environment "production")
+# Las migraciones de base (updates/version.yaml) NO se corren solas:
+# usar "Run workflow" con run_migrations = true cuando el cambio las necesite.
+#
+# Repo:        var PLUGIN_DIR (ej. plugins/cristo/realstate)
+# Environment: secret SSH_PRIVATE_KEY
+#              vars SSH_HOST, SSH_USER, SSH_KNOWN_HOSTS, APP_PATH, PHP_BIN
+
+on:
+  push:
+    branches: [master, dev]
+  workflow_dispatch:
+    inputs:
+      run_migrations:
+        description: "Correr php artisan october:migrate despues del deploy"
+        type: boolean
+        default: false
+
+concurrency:
+  group: deploy-${{ github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment: ${{ github.ref_name == 'master' && 'production' || 'development' }}
+    timeout-minutes: 10
+
+    env:
+      REMOTE: ${{ vars.SSH_USER }}@${{ vars.SSH_HOST }}
+      SSH_OPTS: -i ~/.ssh/deploy_key -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Configurar SSH
+        env:
+          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          SSH_KNOWN_HOSTS: ${{ vars.SSH_KNOWN_HOSTS }}
+        run: |
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$SSH_PRIVATE_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          printf '%s\n' "$SSH_KNOWN_HOSTS" > ~/.ssh/known_hosts
+
+      - name: Subir plugin (rsync)
+        run: |
+          test -n "${{ vars.PLUGIN_DIR }}" || { echo "Falta la variable PLUGIN_DIR"; exit 1; }
+          rsync -rlzc --delete --itemize-changes \
+            --chmod=D775,F664 \
+            --exclude='.git/' \
+            --exclude='.github/' \
+            --exclude='.vscode/' \
+            --exclude='.gitignore' \
+            -e "ssh $SSH_OPTS" \
+            ./ "$REMOTE:${{ vars.APP_PATH }}/${{ vars.PLUGIN_DIR }}/"
+
+      - name: Migraciones (manual)
+        if: github.event_name == 'workflow_dispatch' && inputs.run_migrations
+        run: ssh $SSH_OPTS "$REMOTE" "cd '${{ vars.APP_PATH }}' && '${{ vars.PHP_BIN }}' artisan october:migrate"
+
+      - name: Limpiar cache de October
+        run: ssh $SSH_OPTS "$REMOTE" "cd '${{ vars.APP_PATH }}' && '${{ vars.PHP_BIN }}' artisan cache:clear"
+
+      - name: Borrar llave
+        if: always()
+        run: rm -f ~/.ssh/deploy_key
